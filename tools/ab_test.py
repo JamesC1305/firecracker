@@ -148,7 +148,7 @@ def is_ignored(dimensions) -> bool:
 
 
 def load_data_series(data_path: Path):
-    """Recursively collects `metrics.json` files in provided path
+    """Load one metrics file or recursively collect `metrics.json` files in a directory.
 
     Returns a tuple `(data, nodeids)` where `data` maps each dimension set to
     its metrics, and `nodeids` maps each dimension set to the pytest node id
@@ -156,8 +156,12 @@ def load_data_series(data_path: Path):
     """
     data = {}
     nodeids = {}
-    pattern = f"{glob.escape(str(data_path))}/**/metrics.json"
-    for name in glob.glob(pattern, recursive=True):
+    if data_path.is_file():
+        files = [data_path]
+    else:
+        pattern = f"{glob.escape(str(data_path))}/**/metrics.json"
+        files = glob.iglob(pattern, recursive=True)
+    for name in files:
         with open(name, encoding="utf-8") as f:
             j = json.load(f)
 
