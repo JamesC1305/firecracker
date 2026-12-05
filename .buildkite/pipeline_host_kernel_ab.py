@@ -7,8 +7,10 @@ import argparse
 import json
 import os
 import re
+import shlex
 
 from common import DEFAULT_INSTANCES, BKPipeline, overlay_dict
+from host_kernel_cmdline import CMDLINE_FILE, add_cmdline_args, cmdline_policy
 from host_kernel_report import RELEASE_FILE, full_release, step_key
 from perf_suites import add_perf_suites, perf_test
 from pr_suites import (
@@ -50,6 +52,7 @@ class KernelPipeline(BKPipeline):
         default="6.18.65-132.193.amzn2023",
         help="expected uname -r without the architecture suffix on B",
     )
+    add_cmdline_args(parser)
     parser.add_argument("--os", default="al2023")
     parser.add_argument(
         "--instances", nargs="+", choices=DEFAULT_INSTANCES, default=DEFAULT_INSTANCES
@@ -83,7 +86,7 @@ class KernelPipeline(BKPipeline):
     )
 
 
-def add_matrix(pipeline, kind, repeats, releases):
+def add_matrix(pipeline, kind, repeats, releases, policies):
     """Key the groups and jobs identically for both execution and reporting."""
     groups = {}
     for repeat in range(1, repeats + 1):
@@ -110,10 +113,19 @@ def add_matrix(pipeline, kind, repeats, releases):
                 job["key"] = step_key(key, agent["instance"], agent["kv"])
                 release = full_release(releases[agent["kv"]], agent["instance"])
                 marker = f"test_results/{RELEASE_FILE}"
-                job["command"][:0] = [
+                preflight = [
                     f"mkdir -p test_results && uname -r | tee {marker}",
+                    f"cat /proc/cmdline > test_results/{CMDLINE_FILE}",
                     f"grep -Fxq -- '{release}' {marker} || {{ echo 'Expected host kernel {release}' >&2; exit 1; }}",
                 ]
+                policy = policies.get(agent["kv"])
+                if policy:
+                    # Buildkite interpolates $ even inside shell quotes at upload.
+                    quoted = shlex.quote(json.dumps(policy)).replace("$", "$$")
+                    preflight.append(
+                        f"python3 .buildkite/host_kernel_cmdline.py {quoted}"
+                    )
+                job["command"][:0] = preflight
             pipeline.steps.append(group)
     return groups
 
@@ -183,19 +195,25 @@ def main():
     if args.perf_repeats < 1:
         pipeline.parser.error("--perf-repeats must be at least 1")
     pipeline.per_instance["platforms"] = [(args.os, k) for k in kernels]
+    policies = {
+        tag: cmdline_policy(args, side) for tag, side in zip(kernels, ("a", "b"))
+    }
+    policies = {tag: policy for tag, policy in policies.items() if policy}
     groups = {}
     if "functional" in suites:
-        groups["functional"] = add_matrix(pipeline, "functional", 1, releases)
+        groups["functional"] = add_matrix(pipeline, "functional", 1, releases, policies)
     if "no-block" in suites:
         pipeline.per_instance = overlay_dict(pipeline.per_instance, NO_BLOCK_DEFAULTS)
-        groups["no-block"] = add_matrix(pipeline, "no-block", 1, releases)
+        groups["no-block"] = add_matrix(pipeline, "no-block", 1, releases, policies)
     if "perf" in suites:
         # Nightly priorities, host exclusivity, failure dumps, and timeouts.
         del pipeline.per_instance["timeout_in_minutes"]
         pipeline.per_instance.update(
             priority=2, agents={**QUEUE, "ag": 1}, env={"FC_TEST_DUMP_ON_FAILURE": "1"}
         )
-        groups["perf"] = add_matrix(pipeline, "perf", args.perf_repeats, releases)
+        groups["perf"] = add_matrix(
+            pipeline, "perf", args.perf_repeats, releases, policies
+        )
     # Later uploads may appear before earlier ones. Do not infer dependencies
     # from presentation order, even for roots (compilers and PR build tests).
     report_dependencies = []
@@ -223,8 +241,9 @@ def main():
                         "instances": args.instances,
                         "kernels": list(releases.items()),
                         "groups": groups,
+                        **({"cmdline": policies} if policies else {}),
                     }
-                )
+                ).replace("$", "$$")
             },
             "artifact_paths": ["host-kernel-reports/*"],
         }

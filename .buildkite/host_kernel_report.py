@@ -17,6 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import get_arch_for_instance
+from host_kernel_cmdline import (
+    CMDLINE_FILE,
+    add_cmdline_args,
+    cmdline_policy,
+    read_cmdline,
+)
 from perf_suites import perf_test
 
 # The pipeline generator imports this module and the report step runs it, both
@@ -37,6 +43,8 @@ class Side:
 
     paths: list = field(default_factory=list)
     releases: set = field(default_factory=set)
+    cmdline_tokens: set = field(default_factory=set)
+    cmdline_jobs: int = 0
     errors: list = field(default_factory=list)
     invalid: list = field(default_factory=list)
 
@@ -103,6 +111,8 @@ def s3_fetcher(prefix, build):
                 "data.tar.gz",
                 "--include",
                 RELEASE_FILE,
+                "--include",
+                CMDLINE_FILE,
                 "--only-show-errors",
             ],
             check=False,
@@ -117,9 +127,10 @@ def s3_fetcher(prefix, build):
 
 
 def download(job):
-    """Retain the release marker, even if preflight failed before devtool ran."""
+    """Retain host markers even if preflight failed before devtool ran."""
     key, dest, fetch = job
     dest.mkdir()
+    files = {Path(RELEASE_FILE), Path(CMDLINE_FILE), Path("test-report.json")}
     archive = dest / "test_results/data.tar.gz"
     error = fetch(key, dest)
     if error:
@@ -131,8 +142,7 @@ def download(job):
             for item in tar:
                 name = Path(item.name)
                 if not item.isfile() or (
-                    name not in (Path(RELEASE_FILE), Path("test-report.json"))
-                    and name.name != "metrics.json"
+                    name not in files and name.name != "metrics.json"
                 ):
                     continue
                 if name.is_absolute() or ".." in name.parts:
@@ -152,8 +162,8 @@ def download(job):
 
 
 def collect_side(groups, instance, kernel, root, fetch):
-    """Inspect the recorded release even for jobs that produced no pytest data."""
-    tag, release = kernel
+    """Inspect the host markers even for jobs that produced no pytest data."""
+    tag, release, policy = kernel
     expected = full_release(release, instance)
     side = Side()
     keys = (step_key(group, instance, tag) for group in groups)
@@ -171,6 +181,15 @@ def collect_side(groups, instance, kernel, root, fetch):
         side.releases.add(observed)
         if observed != expected:
             side.invalid.append(f"{key}: expected {expected}, observed {observed}")
+        tokens, errors = read_cmdline(directory, policy)
+        side.invalid.extend(f"{key}: {message}" for message in errors)
+        if tokens is not None:
+            side.cmdline_jobs += 1
+            side.cmdline_tokens.update(
+                token
+                for token in tokens
+                if not token.startswith(("BOOT_IMAGE=", "root="))
+            )
         if error:
             side.errors.append(error)
         else:
@@ -241,10 +260,28 @@ def compare_group(kind, groups, kernels, instance, root, report, options, fetch)
     return differences, state, a, b, coverage
 
 
+def cmdline_delta(a, b, expected):
+    """Show only arguments observed on one side, not disk-specific boot paths."""
+    if not (a.cmdline_jobs or b.cmdline_jobs):
+        return ""  # Neither side of a legacy build recorded its command line.
+    if a.cmdline_jobs != expected or b.cmdline_jobs != expected:
+        return "missing command-line records"
+    delta = "; ".join(
+        f"{side} only: {' '.join(sorted(only))}"
+        for side, only in (
+            ("A", a.cmdline_tokens - b.cmdline_tokens),
+            ("B", b.cmdline_tokens - a.cmdline_tokens),
+        )
+        if only
+    )
+    return delta or "no side-only arguments"
+
+
 def compare_cell(kind, comparisons, kernels, instance, out, fetch):
     """Roll up the per-group reports without averaging unrelated perf metrics."""
     changed, incomplete, invalid = [], [], []
     releases_a, releases_b = set(), set()
+    deltas = {}
     differences = count_a = count_b = expected = 0
     coverage = Counter()
     for name, groups in comparisons.items():
@@ -268,6 +305,9 @@ def compare_cell(kind, comparisons, kernels, instance, out, fetch):
         count_b += len(b.paths)
         releases_a.update(a.releases)
         releases_b.update(b.releases)
+        delta = cmdline_delta(a, b, len(groups))
+        if delta:
+            deltas.setdefault(delta, []).append(name)
         expected += len(groups)
         coverage.update(measured)
         if result:
@@ -287,6 +327,9 @@ def compare_cell(kind, comparisons, kernels, instance, out, fetch):
         f"A {count_a}/{expected}, B {count_b}/{expected} jobs",
         f"uname -r A: {', '.join(sorted(releases_a))}; B: {', '.join(sorted(releases_b))}",
     ]
+    for delta, names in deltas.items():
+        label = "" if len(names) == len(comparisons) else f"{', '.join(names)} "
+        details.append(f"{label}cmdline: {delta}")
     if not coverage:
         details.append("coverage not measured")
     elif kind == "perf":
@@ -310,6 +353,10 @@ def summarize(plan, out=Path("host-kernel-reports"), fetch=fetch_agent, annotate
     """Compare every instance even if earlier jobs or comparisons failed."""
     out.mkdir(parents=True, exist_ok=True)
     kinds = plan["groups"]
+    kernels = [
+        (tag, release, plan.get("cmdline", {}).get(tag, {}))
+        for tag, release in plan["kernels"]
+    ]
     rows = [
         "; ".join(
             f"{side}: `{tag}` expects `{release}`"
@@ -324,9 +371,7 @@ def summarize(plan, out=Path("host-kernel-reports"), fetch=fetch_agent, annotate
     for instance in plan["instances"]:
         cells = []
         for kind, groups in kinds.items():
-            cell, bad = compare_cell(
-                kind, groups, plan["kernels"], instance, out, fetch
-            )
+            cell, bad = compare_cell(kind, groups, kernels, instance, out, fetch)
             cells.append(cell)
             failed |= bad
         rows.append(f"| {instance} | " + " | ".join(cells) + " |")
@@ -370,6 +415,7 @@ def main():
         help="original report step's HOST_KERNEL_MATRIX JSON",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("host-kernel-reports"))
+    add_cmdline_args(parser)
     args = parser.parse_args()
     if args.replay_s3 or args.build_json or args.matrix_json:
         if not all((args.replay_s3, args.build_json, args.matrix_json)):
@@ -382,8 +428,14 @@ def main():
             fetch = s3_fetcher(args.replay_s3, build)
         except (KeyError, OSError, ValueError) as err:
             parser.error(str(err))
-        return summarize(matrix, args.output_dir, fetch=fetch, annotate=False)
-    return summarize(json.loads(os.environ["HOST_KERNEL_MATRIX"]), args.output_dir)
+    else:
+        matrix = json.loads(os.environ["HOST_KERNEL_MATRIX"])
+        fetch = fetch_agent
+    for (tag, _), side in zip(matrix["kernels"], ("a", "b")):
+        for mode, tokens in cmdline_policy(args, side).items():
+            policy = matrix.setdefault("cmdline", {}).setdefault(tag, {})
+            policy.setdefault(mode, []).extend(tokens)
+    return summarize(matrix, args.output_dir, fetch=fetch, annotate=not args.replay_s3)
 
 
 if __name__ == "__main__":
